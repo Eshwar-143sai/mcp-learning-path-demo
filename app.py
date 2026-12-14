@@ -50,8 +50,7 @@ DRIVE_CONTENT_WRITE_SLUGS = {
 }
 
 st.set_page_config(
-    page_title="MCP POC",
-    page_icon="🤖",
+    page_title="Learning Path Builder",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -59,36 +58,90 @@ st.set_page_config(
 CUSTOM_CSS = """
 <style>
 .block-container {
-    max-width: 1160px;
+    max-width: 1120px;
     margin: 0 auto;
-    padding-top: 1.75rem;
-    padding-bottom: 2.5rem;
+    padding-top: 2rem;
+    padding-bottom: 2.75rem;
+    color: #1F1B16;
+}
+h1 {
+    font-size: 1.9rem !important;
+    font-weight: 650 !important;
+    letter-spacing: -0.01em;
+    color: #1F1B16 !important;
+    margin-bottom: 0.25rem !important;
+}
+h2, h3 {
+    font-size: 1.15rem !important;
+    font-weight: 600 !important;
+    color: #1F1B16 !important;
+}
+a {
+    color: #B4532A !important;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+a:hover {
+    color: #8E3F1E !important;
 }
 div[data-testid="stVerticalBlockBorderWrapper"] {
-    border-radius: 14px;
-    border: 1px solid rgba(148, 163, 184, 0.22);
-    background-color: rgba(19, 26, 38, 0.72);
-    padding: 0.35rem 0.5rem;
-    transition: border-color 0.2s ease, box-shadow 0.2s ease;
-}
-div[data-testid="stVerticalBlockBorderWrapper"]:hover {
-    border-color: rgba(79, 139, 249, 0.45);
+    border-radius: 8px;
+    border: 1px solid #DDD5C9;
+    background-color: #F1ECE4;
+    padding: 0.75rem 0.95rem;
+    box-shadow: none !important;
 }
 div.stButton > button,
 div.stDownloadButton > button,
-div[data-testid="stFormSubmitButton"] > button {
-    border-radius: 10px;
-    transition: transform 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+div[data-testid="stFormSubmitButton"] > button,
+a[data-testid="stBaseLinkButton-secondary"],
+a[data-testid="stBaseLinkButton-primary"] {
+    border-radius: 6px !important;
+    box-shadow: none !important;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
-div.stButton > button:hover,
+div[data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"],
+div.stButton > button[kind="primary"] {
+    background-color: #B4532A !important;
+    border-color: #B4532A !important;
+    color: #FAF7F2 !important;
+}
+div[data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"]:hover,
+div.stButton > button[kind="primary"]:hover {
+    background-color: #9A4320 !important;
+    border-color: #9A4320 !important;
+}
+div.stButton > button[kind="secondary"]:hover,
 div.stDownloadButton > button:hover,
-div[data-testid="stFormSubmitButton"] > button:hover {
-    transform: translateY(-1px);
+div[data-testid="stFormSubmitButton"] > button[kind="secondaryFormSubmit"]:hover {
+    border-color: #B4532A !important;
+    color: #B4532A !important;
+}
+button[data-baseweb="tab"][aria-selected="true"] {
+    color: #B4532A !important;
+}
+div[data-baseweb="tab-highlight"] {
+    background-color: #B4532A !important;
+}
+div[data-testid="stSlider"] [role="slider"] {
+    background-color: #B4532A !important;
+    border-color: #B4532A !important;
+    box-shadow: none !important;
+}
+.neutral-note {
+    background-color: #EFECE6;
+    border: 1px solid #DDD5C9;
+    border-radius: 6px;
+    padding: 0.75rem 0.95rem;
+    color: #4A4238;
+    font-size: 0.95rem;
+    line-height: 1.5;
+    margin: 0.4rem 0 0.75rem 0;
 }
 @media (max-width: 768px) {
     .block-container {
-        padding-left: 0.9rem;
-        padding-right: 0.9rem;
+        padding-left: 1rem;
+        padding-right: 1rem;
     }
     div[data-testid="stHorizontalBlock"] {
         flex-direction: column;
@@ -312,11 +365,11 @@ def _clear_topic() -> None:
 
 
 def _toast_plan_download() -> None:
-    st.toast("Downloaded learning_path.md", icon="📥")
+    st.toast("Downloaded learning_path.md")
 
 
 def _toast_csv_download() -> None:
-    st.toast("Downloaded run_history.csv", icon="📥")
+    st.toast("Downloaded run_history.csv")
 
 
 def _load_selected_run() -> None:
@@ -325,7 +378,7 @@ def _load_selected_run() -> None:
     snapshots = st.session_state.get("run_snapshots", [])
     if idx is not None and 0 <= idx < len(snapshots):
         st.session_state["last_run"] = snapshots[idx]
-        st.toast("Loaded run into Output card", icon="📂")
+        st.toast("Loaded run into Output card")
 
 
 def _history_to_csv(rows: list[dict]) -> str:
@@ -375,7 +428,7 @@ def render_run_summary(
     tool_errors: int,
 ) -> None:
     """Show run status, metrics, and automatic checks on the final output."""
-    st.subheader("Run Summary & Output Checks")
+    st.subheader("Run Summary")
     st.write(f"**Status:** {status}")
     if failure_reason:
         st.write(f"**Failure reason:** {failure_reason}")
@@ -419,8 +472,8 @@ env_youtube_url = os.getenv("YOUTUBE_MCP_URL", "")
 env_drive_url = os.getenv("DRIVE_MCP_URL", "")
 env_notion_url = os.getenv("NOTION_MCP_URL", "")
 
-st.title("🤖 Learning Path Generator (MCP)")
-st.caption("Generate a structured day-wise study plan in Notion or Google Drive with curated YouTube videos.")
+st.title("Learning Path Builder")
+st.caption("Build a day-wise study plan in Notion or Google Drive with YouTube videos.")
 
 # Missing required .env variable error card (only variable names, never values)
 base_missing = [
@@ -452,10 +505,10 @@ with left_col:
 
         with st.form(key="learning_goal_form", clear_on_submit=False, border=False):
             topic_raw = st.text_area(
-                "Learning topic",
+                "Your topic",
                 key="topic_input",
                 height=110,
-                placeholder="Describe what you want to learn...",
+                placeholder="Enter a topic you want to learn",
                 help="Press Ctrl+Enter to submit (5 to 200 characters).",
             )
             current_len = len(st.session_state.topic_input.strip())
@@ -710,7 +763,10 @@ if generate_clicked and not clear_clicked:
 with output_placeholder:
     last_run = st.session_state.last_run
     if not last_run:
-        st.info("Fill in a topic on the left and click **Generate Learning Path** (or press **Ctrl+Enter**).")
+        st.markdown(
+            '<div class="neutral-note">Enter your topic on the left and click <strong>Generate Learning Path</strong> (or press <strong>Ctrl+Enter</strong>).</div>',
+            unsafe_allow_html=True,
+        )
     else:
         if last_run.get("error_type"):
             st.error(
@@ -739,7 +795,7 @@ with output_placeholder:
                     st.warning("Playlist link is missing from the generated output.")
 
             if last_run["final_text"]:
-                st.markdown(f"📚 {last_run['final_text']}")
+                st.markdown(last_run["final_text"])
                 st.download_button(
                     "Download Plan (learning_path.md)",
                     data=last_run["final_text"],
@@ -773,7 +829,10 @@ with output_placeholder:
                 for step in last_run["tool_steps"]:
                     st.write(f"• {step}")
             else:
-                st.info("No MCP tool steps were recorded for this run.")
+                st.markdown(
+                    '<div class="neutral-note">No MCP tool steps were recorded for this run.</div>',
+                    unsafe_allow_html=True,
+                )
 
 # Collapsed History expander below the two cards
 with st.expander("History", expanded=False):
