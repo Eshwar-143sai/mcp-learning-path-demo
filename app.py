@@ -1,4 +1,12 @@
+import csv
+import io
+import json
 import os
+import re
+import time
+import traceback
+from datetime import datetime
+
 from dotenv import load_dotenv
 import streamlit as st
 from langchain_core.messages import AIMessage, ToolMessage
@@ -6,15 +14,102 @@ from utils import run_agent_sync
 
 load_dotenv()
 
-st.set_page_config(page_title="MCP POC", page_icon="🤖", layout="wide")
-st.title("Model Context Protocol(MCP) - Learning Path Generator")
+MIN_TOPIC_LENGTH = 5
+MAX_TOPIC_LENGTH = 200
+
+NOTION_URL_PATTERN = re.compile(
+    r"https?://(?:[\w.-]+\.)?(?:notion\.so|notion\.site|notion\.com)/[^\s\)\]>\"']+",
+    re.IGNORECASE,
+)
+DRIVE_URL_PATTERN = re.compile(
+    r"https?://(?:[\w.-]+\.)?(?:docs\.google\.com|drive\.google\.com)/[^\s\)\]>\"']+",
+    re.IGNORECASE,
+)
+PLAYLIST_URL_PATTERN = re.compile(
+    r"https?://(?:www\.)?youtube\.com/playlist\?[^\s\)\]>\"']+",
+    re.IGNORECASE,
+)
+WATCH_URL_PATTERN = re.compile(
+    r"https?://(?:www\.)?youtube\.com/watch\?[^\s\)\]>\"']+",
+    re.IGNORECASE,
+)
+
+NOTION_CONTENT_WRITE_SLUGS = {
+    "NOTION_ADD_MULTIPLE_PAGE_CONTENT",
+    "NOTION_APPEND_BLOCK_CHILDREN",
+    "NOTION_ADD_PAGE_CONTENT",
+}
+DRIVE_CONTENT_WRITE_SLUGS = {
+    "GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN",
+    "GOOGLEDOCS_UPDATE_DOCUMENT_MARKDOWN",
+    "GOOGLEDOCS_INSERT_TEXT",
+    "GOOGLEDOCS_BATCH_UPDATE",
+    "GOOGLEDRIVE_CREATE_FILE_FROM_TEXT",
+    "GOOGLEDRIVE_UPDATE_FILE",
+    "GOOGLEDRIVE_UPLOAD_FILE",
+}
+
+st.set_page_config(
+    page_title="MCP POC",
+    page_icon="🤖",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+CUSTOM_CSS = """
+<style>
+.block-container {
+    max-width: 1160px;
+    margin: 0 auto;
+    padding-top: 1.75rem;
+    padding-bottom: 2.5rem;
+}
+div[data-testid="stVerticalBlockBorderWrapper"] {
+    border-radius: 14px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background-color: rgba(19, 26, 38, 0.72);
+    padding: 0.35rem 0.5rem;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+    border-color: rgba(79, 139, 249, 0.45);
+}
+div.stButton > button,
+div.stDownloadButton > button,
+div[data-testid="stFormSubmitButton"] > button {
+    border-radius: 10px;
+    transition: transform 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+div.stButton > button:hover,
+div.stDownloadButton > button:hover,
+div[data-testid="stFormSubmitButton"] > button:hover {
+    transform: translateY(-1px);
+}
+@media (max-width: 768px) {
+    .block-container {
+        padding-left: 0.9rem;
+        padding-right: 0.9rem;
+    }
+    div[data-testid="stHorizontalBlock"] {
+        flex-direction: column;
+        gap: 0.75rem;
+    }
+    div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
+        width: 100% !important;
+        flex: 1 1 100% !important;
+    }
+}
+</style>
+"""
+st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 # Initialize session state
 for key, default in {
-    "current_step": "",
-    "progress": 0.0,
-    "last_section": "",
     "is_generating": False,
+    "topic_input": "",
+    "last_run": None,
+    "run_history": [],
+    "run_snapshots": [],
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -35,177 +130,686 @@ def _extract_text(content) -> str:
     return str(content) if content else ""
 
 
-# Load defaults securely from .env (never displayed in plaintext)
+def _is_tool_error(msg) -> bool:
+    """Return True if a tool result looks like a failure."""
+    if getattr(msg, "status", "") == "error":
+        return True
+    content = _extract_text(msg.content).lower()
+    return '"successful": false' in content or '"successful":false' in content
+
+
+def _sanitize_reason(error_text: str = "", status_code=None) -> str:
+    """Map raw tool error details into a short, safe reason without URLs or tokens."""
+    lower = (error_text or "").lower()
+    if "quotaexceeded" in lower or ("exceeded your" in lower and "quota" in lower):
+        return "quotaExceeded"
+    if "ratelimit" in lower or "rate limit" in lower or status_code == 429:
+        return "429"
+    if "unauthorized" in lower or "invalid_api_key" in lower or status_code == 401:
+        return "401"
+    if "forbidden" in lower or status_code == 403:
+        return "403"
+    if "not found" in lower or status_code == 404:
+        return "404"
+    if "timeout" in lower or "timed out" in lower:
+        return "timeout"
+    if status_code is not None:
+        try:
+            code_int = int(status_code)
+            if not (200 <= code_int < 300):
+                return str(code_int)
+        except (ValueError, TypeError):
+            pass
+    return "tool reported an error"
+
+
+def _parse_tool_message(
+    msg: ToolMessage, secondary_tool: str
+) -> tuple[list[str], int, bool, bool, bool, list[str]]:
+    """
+    Parse a ToolMessage into (step_lines, error_count, playlist_create_failed, playlist_add_failed, doc_content_written, reasons).
+    Ensures error_count always matches the number of Failed (...) lines emitted to Tool Steps.
+    """
+    raw_text = _extract_text(msg.content).strip()
+    content_write_slugs = (
+        DRIVE_CONTENT_WRITE_SLUGS if secondary_tool == "Drive" else NOTION_CONTENT_WRITE_SLUGS
+    )
+
+    if msg.name == "COMPOSIO_MULTI_EXECUTE_TOOL" and raw_text:
+        try:
+            payload = json.loads(raw_text)
+        except (ValueError, TypeError):
+            payload = None
+
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            results = data.get("results") if isinstance(data, dict) else None
+
+            if isinstance(results, list) and results:
+                lines: list[str] = []
+                error_count = 0
+                playlist_create_failed = False
+                playlist_add_failed = False
+                doc_content_written = False
+                reasons: list[str] = []
+
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    slug = item.get("tool_slug") or "UNKNOWN_TOOL"
+                    response = item.get("response") if isinstance(item.get("response"), dict) else {}
+                    resp_data = response.get("data") if isinstance(response.get("data"), dict) else {}
+                    succeeded = bool(response.get("successful"))
+
+                    if succeeded:
+                        lines.append(f"{slug}: Success")
+                        if slug in content_write_slugs:
+                            doc_content_written = True
+                    else:
+                        status_code = resp_data.get("status_code")
+                        err_msg = str(
+                            response.get("error")
+                            or item.get("error")
+                            or resp_data.get("message")
+                            or ""
+                        )
+                        reason = _sanitize_reason(err_msg, status_code)
+                        lines.append(f"{slug}: Failed ({reason})")
+                        error_count += 1
+                        if reason not in reasons:
+                            reasons.append(reason)
+                        if slug == "YOUTUBE_CREATE_PLAYLIST":
+                            playlist_create_failed = True
+                        if slug == "YOUTUBE_ADD_VIDEO_TO_PLAYLIST":
+                            playlist_add_failed = True
+
+                if lines:
+                    return (
+                        lines,
+                        error_count,
+                        playlist_create_failed,
+                        playlist_add_failed,
+                        doc_content_written,
+                        reasons,
+                    )
+
+            if payload.get("successful") is False:
+                err_msg = str(payload.get("error") or "")
+                reason = _sanitize_reason(err_msg)
+                return [f"{msg.name}: Failed ({reason})"], 1, False, False, False, [reason]
+
+    if _is_tool_error(msg):
+        reason = _sanitize_reason(raw_text)
+        return [f"Result from {msg.name}: Failed ({reason})"], 1, False, False, False, [reason]
+
+    return [f"Result from {msg.name}"], 0, False, False, False, []
+
+
+def _format_failure_summary(reasons: list[str], has_doc: bool, has_playlist: bool) -> str:
+    """Build a short sanitized failure reason string."""
+    if not reasons:
+        if not has_doc and not has_playlist:
+            return "No links generated"
+        if not has_playlist:
+            return "Playlist link missing"
+        if not has_doc:
+            return "Document link missing"
+        return ""
+
+    mapped = []
+    for r in reasons:
+        if r == "quotaExceeded":
+            label = "YouTube quota exceeded"
+        elif r == "tool reported an error":
+            label = "tool reported an error"
+        elif r == "403":
+            label = "Permission error (403)"
+        elif r == "401":
+            label = "Auth error (401)"
+        elif r == "timeout":
+            label = "Request timeout"
+        else:
+            label = f"Tool error ({r})"
+        if label not in mapped:
+            mapped.append(label)
+    return "; ".join(mapped)
+
+
+def _extract_links(final_text: str, secondary_tool: str) -> tuple[str | None, str | None, list[str]]:
+    """Extract document URL, playlist URL, and deduplicated watch URLs from text."""
+    text = final_text or ""
+    doc_pattern = DRIVE_URL_PATTERN if secondary_tool == "Drive" else NOTION_URL_PATTERN
+    doc_match = doc_pattern.search(text)
+    playlist_match = PLAYLIST_URL_PATTERN.search(text)
+    doc_url = doc_match.group(0).rstrip(".,;:") if doc_match else None
+    playlist_url = playlist_match.group(0).rstrip(".,;:") if playlist_match else None
+
+    watch_urls: list[str] = []
+    for match in WATCH_URL_PATTERN.findall(text):
+        cleaned = match.rstrip(".,;:")
+        if cleaned not in watch_urls:
+            watch_urls.append(cleaned)
+
+    return doc_url, playlist_url, watch_urls
+
+
+def _render_link_button(label: str, url: str) -> None:
+    """Render a link button, falling back to a markdown link if unavailable."""
+    if hasattr(st, "link_button"):
+        st.link_button(label, url, width="stretch")
+    else:
+        st.markdown(f"[{label}]({url})")
+
+
+def _set_example_topic(example_topic: str) -> None:
+    """Populate the topic text area when an example chip is clicked."""
+    st.session_state["topic_input"] = example_topic
+
+
+def _clear_topic() -> None:
+    """Clear the topic text area."""
+    st.session_state["topic_input"] = ""
+
+
+def _toast_plan_download() -> None:
+    st.toast("Downloaded learning_path.md", icon="📥")
+
+
+def _toast_csv_download() -> None:
+    st.toast("Downloaded run_history.csv", icon="📥")
+
+
+def _load_selected_run() -> None:
+    """Reload the chosen run snapshot from History into the Output card."""
+    idx = st.session_state.get("history_select")
+    snapshots = st.session_state.get("run_snapshots", [])
+    if idx is not None and 0 <= idx < len(snapshots):
+        st.session_state["last_run"] = snapshots[idx]
+        st.toast("Loaded run into Output card", icon="📂")
+
+
+def _history_to_csv(rows: list[dict]) -> str:
+    """Serialize run history rows to CSV without exposing keys, MCP URLs, or raw errors."""
+    if not rows:
+        return ""
+    output = io.StringIO()
+    fieldnames = list(rows[0].keys())
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    return output.getvalue()
+
+
+def _missing_config_vars(
+    gemini_key: str,
+    youtube_url: str,
+    drive_url: str,
+    notion_url: str,
+    secondary_tool: str,
+) -> list[str]:
+    """Return missing .env variable names (never values)."""
+    missing = []
+    if not gemini_key:
+        missing.append("GEMINI_API_KEY")
+    if not youtube_url:
+        missing.append("YOUTUBE_MCP_URL")
+    is_composio_yt = "connect.composio.dev" in (youtube_url or "")
+    if secondary_tool == "Drive" and not (drive_url or is_composio_yt):
+        missing.append("DRIVE_MCP_URL")
+    if secondary_tool == "Notion" and not (notion_url or is_composio_yt):
+        missing.append("NOTION_MCP_URL")
+    return missing
+
+
+def render_run_summary(
+    status: str,
+    failure_reason: str,
+    has_doc: bool,
+    doc_content_written: bool,
+    has_playlist: bool,
+    playlist_create_failed: bool,
+    playlist_add_failed: bool,
+    watch_urls: list[str],
+    elapsed: float,
+    tool_calls: int,
+    tool_errors: int,
+) -> None:
+    """Show run status, metrics, and automatic checks on the final output."""
+    st.subheader("Run Summary & Output Checks")
+    st.write(f"**Status:** {status}")
+    if failure_reason:
+        st.write(f"**Failure reason:** {failure_reason}")
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Time taken", f"{elapsed:.0f}s")
+    c2.metric("Tool calls", tool_calls)
+    c3.metric("Tool errors", tool_errors)
+
+    st.write("✅ Document link found" if has_doc else "❌ Document link missing")
+    st.write(
+        "✅ Document content written"
+        if doc_content_written
+        else "⚠️ Document created but content may be missing"
+    )
+
+    if has_playlist and playlist_create_failed:
+        st.write("⚠️ Playlist link present but playlist creation failed; the link may be invalid")
+    elif has_playlist and playlist_add_failed:
+        st.write("⚠️ Playlist created but videos could not be added (may be empty)")
+        if watch_urls:
+            st.caption("Individual video links:")
+            for url in watch_urls:
+                st.markdown(f"- [{url}]({url})")
+    elif has_playlist:
+        st.write("✅ Playlist link found")
+    else:
+        st.write("❌ Playlist link missing")
+
+    if status != "Success":
+        st.warning(
+            "The output has a missing, incomplete, or failed step. "
+            "Open the 'Tool Steps' tab to see what happened."
+        )
+
+
+# Load configuration strictly from .env (never display values)
 env_gemini_key = os.getenv("GEMINI_API_KEY", "")
 env_composio_key = os.getenv("COMPOSIO_API_KEY", "")
 env_youtube_url = os.getenv("YOUTUBE_MCP_URL", "")
 env_drive_url = os.getenv("DRIVE_MCP_URL", "")
 env_notion_url = os.getenv("NOTION_MCP_URL", "")
 
-# Sidebar for configuration
-st.sidebar.header("Configuration")
+st.title("🤖 Learning Path Generator (MCP)")
+st.caption("Generate a structured day-wise study plan in Notion or Google Drive with curated YouTube videos.")
 
-if env_gemini_key:
-    st.sidebar.success("Google API Key loaded from .env")
-    google_api_key_input = st.sidebar.text_input(
-        "Override Google API Key (optional)", type="password"
-    )
-    google_api_key = google_api_key_input or env_gemini_key
-else:
-    google_api_key = st.sidebar.text_input("Google API Key", type="password")
+# Missing required .env variable error card (only variable names, never values)
+base_missing = [
+    name
+    for name, val in [("GEMINI_API_KEY", env_gemini_key), ("YOUTUBE_MCP_URL", env_youtube_url)]
+    if not val
+]
+if base_missing:
+    with st.container(border=True):
+        st.error(f"Missing configuration: {', '.join(base_missing)}")
 
-if env_composio_key:
-    st.sidebar.success("Composio Key loaded from .env")
-    composio_key_input = st.sidebar.text_input(
-        "Override Composio Key (optional)", type="password"
-    )
-    composio_api_key = composio_key_input or env_composio_key
-else:
-    composio_api_key = st.sidebar.text_input("Composio Consumer Key (optional)", type="password")
+left_col, right_col = st.columns([1, 1.35], gap="large")
 
-st.sidebar.subheader("MCP Integrations")
-if env_youtube_url:
-    st.sidebar.caption("YouTube MCP URL loaded from .env")
-youtube_mcp_input = st.sidebar.text_input(
-    "YouTube MCP URL (optional override)" if env_youtube_url else "YouTube URL (Required)",
-    placeholder="Leave blank to use .env" if env_youtube_url else "Enter your MCP YouTube URL",
-)
-youtube_mcp_url = youtube_mcp_input or env_youtube_url
+with left_col:
+    with st.container(border=True):
+        st.subheader("Input")
+        st.caption("Quick examples:")
+        example_topics = ["Python basics", "SQL fundamentals", "ROS 2 robotics"]
+        chip_cols = st.columns(len(example_topics))
+        for idx, ex_topic in enumerate(example_topics):
+            with chip_cols[idx]:
+                st.button(
+                    ex_topic,
+                    key=f"example_chip_{idx}",
+                    on_click=_set_example_topic,
+                    args=(ex_topic,),
+                    width="stretch",
+                )
 
-secondary_tool = st.sidebar.radio("Select Secondary Tool:", ["Notion", "Drive"])
-
-if secondary_tool == "Drive":
-    if env_drive_url:
-        st.sidebar.caption("Drive MCP URL loaded from .env")
-    drive_input = st.sidebar.text_input(
-        "Drive MCP URL (optional override)" if env_drive_url else "Drive URL",
-        placeholder="Leave blank to use .env" if env_drive_url else "Enter your MCP Drive URL",
-    )
-    drive_mcp_url = drive_input or env_drive_url or youtube_mcp_url
-    notion_mcp_url = None
-else:
-    if env_notion_url:
-        st.sidebar.caption("Notion MCP URL loaded from .env")
-    notion_input = st.sidebar.text_input(
-        "Notion MCP URL (optional override)" if env_notion_url else "Notion URL",
-        placeholder="Leave blank to use .env" if env_notion_url else "Enter your MCP Notion URL",
-    )
-    notion_mcp_url = notion_input or env_notion_url or youtube_mcp_url
-    drive_mcp_url = None
-
-# Quick guide
-st.info("""
-**Quick Guide:**
-1. Credentials and MCP endpoints are loaded securely from `.env` (or can be overridden in the sidebar).
-2. Select your secondary tool (**Notion** or **Drive**).
-3. Enter a clear learning goal, for example:
-    - "I want to learn python basics in 3 days"
-    - "I want to learn ROS 2 robotics basics in 3 days"
-""")
-
-st.header("Enter Your Goal")
-user_goal = st.text_input(
-    "Enter your learning goal:",
-    help="Describe what you want to learn, and we'll generate a structured path using YouTube content and your selected tool.",
-)
-
-progress_container = st.container()
-progress_bar = st.empty()
-
-
-def update_progress(message: str):
-    """Update progress in the Streamlit UI."""
-    prev_section = st.session_state.last_section
-    st.session_state.current_step = message
-
-    if "Setting up agent with tools" in message:
-        section = "Setup"
-        st.session_state.progress = 0.1
-    elif "Added Google Drive integration" in message or "Added Notion integration" in message:
-        section = "Integration"
-        st.session_state.progress = 0.2
-    elif "Creating AI agent" in message:
-        section = "Setup"
-        st.session_state.progress = 0.3
-    elif "Generating your learning path" in message:
-        section = "Generation"
-        st.session_state.progress = 0.5
-    elif "Learning path generation complete" in message:
-        section = "Complete"
-        st.session_state.progress = 1.0
-    else:
-        section = prev_section or "Progress"
-
-    st.session_state.last_section = section
-    progress_bar.progress(st.session_state.progress)
-
-    with progress_container:
-        if section != prev_section and section != "Complete":
-            st.write(f"**{section}**")
-        if message == "Learning path generation complete!":
-            st.success("All steps completed! 🎉")
-        else:
-            prefix = "✓" if st.session_state.progress >= 0.5 else "→"
-            st.write(f"{prefix} {message}")
-
-
-if st.button("Generate Learning Path", type="primary", disabled=st.session_state.is_generating):
-    if not google_api_key:
-        st.error("Please configure GEMINI_API_KEY in .env or enter it in the sidebar.")
-    elif not youtube_mcp_url:
-        st.error("Please configure YOUTUBE_MCP_URL in .env or enter it in the sidebar.")
-    elif secondary_tool == "Drive" and not drive_mcp_url:
-        st.error("Please configure DRIVE_MCP_URL in .env or enter it in the sidebar.")
-    elif secondary_tool == "Notion" and not notion_mcp_url:
-        st.error("Please configure NOTION_MCP_URL in .env or enter it in the sidebar.")
-    elif not user_goal:
-        st.warning("Please enter your learning goal.")
-    else:
-        st.session_state.is_generating = True
-        st.session_state.current_step = ""
-        st.session_state.progress = 0.0
-        st.session_state.last_section = ""
-
-        try:
-            result = run_agent_sync(
-                google_api_key=google_api_key,
-                youtube_pipedream_url=youtube_mcp_url,
-                drive_pipedream_url=drive_mcp_url,
-                notion_pipedream_url=notion_mcp_url,
-                composio_api_key=composio_api_key,
-                user_goal=user_goal,
-                progress_callback=update_progress,
+        with st.form(key="learning_goal_form", clear_on_submit=False, border=False):
+            topic_raw = st.text_area(
+                "Learning topic",
+                key="topic_input",
+                height=110,
+                placeholder="Describe what you want to learn...",
+                help="Press Ctrl+Enter to submit (5 to 200 characters).",
+            )
+            current_len = len(st.session_state.topic_input.strip())
+            st.caption(
+                f"{current_len} / {MAX_TOPIC_LENGTH} characters (updates on submit or chip click)"
             )
 
-            st.header("Your Learning Path")
-            messages = result.get("messages", []) if result else []
-            if messages:
-                tool_steps = []
-                ai_outputs = []
+            days = st.slider("Days", min_value=1, max_value=14, value=3, key="days_slider")
+            level = st.selectbox(
+                "Level", ["Beginner", "Intermediate", "Advanced"], key="level_select"
+            )
+            secondary_tool = st.radio(
+                "Secondary tool", ["Notion", "Drive"], horizontal=True, key="secondary_tool_radio"
+            )
+
+            btn_col1, btn_col2 = st.columns([2, 1])
+            with btn_col1:
+                generate_clicked = st.form_submit_button(
+                    "Generate Learning Path",
+                    type="primary",
+                    disabled=st.session_state.is_generating,
+                    width="stretch",
+                )
+            with btn_col2:
+                clear_clicked = st.form_submit_button(
+                    "Clear",
+                    on_click=_clear_topic,
+                    width="stretch",
+                )
+
+with right_col:
+    with st.container(border=True):
+        st.subheader("Output")
+        status_placeholder = st.empty()
+        output_placeholder = st.container()
+
+if generate_clicked and not clear_clicked:
+    topic_clean = topic_raw.strip()
+    missing_vars = _missing_config_vars(
+        env_gemini_key, env_youtube_url, env_drive_url, env_notion_url, secondary_tool
+    )
+
+    if missing_vars:
+        with right_col:
+            st.error(f"Missing configuration: {', '.join(missing_vars)}")
+        st.toast(f"Missing configuration: {', '.join(missing_vars)}", icon="❌")
+    elif not topic_clean:
+        with right_col:
+            st.warning("Please enter your learning topic.")
+        st.toast("Please enter your learning topic.", icon="⚠️")
+    elif len(topic_clean) < MIN_TOPIC_LENGTH:
+        msg = f"Please enter a clearer topic (at least {MIN_TOPIC_LENGTH} characters)."
+        with right_col:
+            st.warning(msg)
+        st.toast(msg, icon="⚠️")
+    elif len(topic_clean) > MAX_TOPIC_LENGTH:
+        msg = f"Your topic is too long. Please keep it under {MAX_TOPIC_LENGTH} characters."
+        with right_col:
+            st.warning(msg)
+        st.toast(msg, icon="⚠️")
+    else:
+        st.session_state.is_generating = True
+        drive_mcp_url = (env_drive_url or env_youtube_url) if secondary_tool == "Drive" else None
+        notion_mcp_url = (env_notion_url or env_youtube_url) if secondary_tool == "Notion" else None
+
+        user_goal = f"I want to learn {topic_clean} in {days} days at {level} level"
+        run_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        start_time = time.time()
+
+        with status_placeholder.status("Generating learning path...", expanded=True) as status_box:
+            def update_progress(message: str) -> None:
+                status_box.write(message)
+
+            try:
+                result = run_agent_sync(
+                    google_api_key=env_gemini_key,
+                    youtube_pipedream_url=env_youtube_url,
+                    drive_pipedream_url=drive_mcp_url,
+                    notion_pipedream_url=notion_mcp_url,
+                    composio_api_key=env_composio_key,
+                    user_goal=user_goal,
+                    progress_callback=update_progress,
+                )
+                elapsed = time.time() - start_time
+
+                messages = result.get("messages", []) if result else []
+                tool_steps: list[str] = []
+                ai_outputs: list[str] = []
+                failure_reasons: list[str] = []
+                tool_call_count = 0
+                tool_error_count = 0
+                playlist_create_failed = False
+                playlist_add_failed = False
+                doc_content_written = False
+
                 for msg in messages:
                     if isinstance(msg, AIMessage):
                         if getattr(msg, "tool_calls", None):
                             for tc in msg.tool_calls:
                                 tool_steps.append(tc.get("name", "tool_call"))
+                                tool_call_count += 1
                         text = _extract_text(msg.content)
                         if text:
                             ai_outputs.append(text)
                     elif isinstance(msg, ToolMessage):
-                        tool_steps.append(f"Result from {msg.name}")
+                        (
+                            lines,
+                            errs,
+                            create_failed,
+                            add_failed,
+                            content_ok,
+                            reasons,
+                        ) = _parse_tool_message(msg, secondary_tool)
+                        tool_steps.extend(lines)
+                        tool_error_count += errs
+                        if create_failed:
+                            playlist_create_failed = True
+                        if add_failed:
+                            playlist_add_failed = True
+                        if content_ok:
+                            doc_content_written = True
+                        for r in reasons:
+                            if r not in failure_reasons:
+                                failure_reasons.append(r)
 
-                if tool_steps:
-                    with st.expander(f"MCP Tool Execution Steps ({len(tool_steps)})", expanded=False):
-                        for step in tool_steps:
-                            st.write(f"• {step}")
+                final_text = ai_outputs[-1] if ai_outputs else ""
+                doc_url, playlist_url, watch_urls = _extract_links(final_text, secondary_tool)
+                has_doc = bool(doc_url)
+                has_playlist = bool(playlist_url)
 
-                if ai_outputs:
-                    st.markdown(f"📚 {ai_outputs[-1]}")
+                if not messages or not final_text or (not has_doc and not has_playlist):
+                    status = "Failed"
+                elif (
+                    has_doc
+                    and has_playlist
+                    and not playlist_create_failed
+                    and not playlist_add_failed
+                    and tool_error_count == 0
+                ):
+                    status = "Success"
                 else:
-                    st.warning("Agent finished without text output.")
+                    status = "Partial"
+
+                failure_reason = (
+                    ""
+                    if status == "Success"
+                    else _format_failure_summary(failure_reasons, has_doc, has_playlist)
+                )
+
+                snapshot = {
+                    "final_text": final_text,
+                    "tool_steps": tool_steps,
+                    "elapsed": elapsed,
+                    "tool_calls": tool_call_count,
+                    "tool_errors": tool_error_count,
+                    "doc_url": doc_url,
+                    "playlist_url": playlist_url,
+                    "watch_urls": watch_urls,
+                    "has_doc": has_doc,
+                    "doc_content_written": doc_content_written,
+                    "has_playlist": has_playlist,
+                    "playlist_create_failed": playlist_create_failed,
+                    "playlist_add_failed": playlist_add_failed,
+                    "status": status,
+                    "failure_reason": failure_reason,
+                }
+                st.session_state.last_run = snapshot
+                st.session_state.run_snapshots.append(snapshot)
+                st.session_state.run_history.append(
+                    {
+                        "time": run_timestamp,
+                        "topic": topic_clean,
+                        "days": days,
+                        "level": level,
+                        "tool": secondary_tool,
+                        "duration": f"{elapsed:.0f}s",
+                        "tool calls": tool_call_count,
+                        "tool errors": tool_error_count,
+                        "document link found": has_doc,
+                        "playlist link found": (
+                            has_playlist
+                            and not playlist_create_failed
+                            and not playlist_add_failed
+                        ),
+                        "status": status,
+                        "failure reason": failure_reason,
+                    }
+                )
+
+                if status == "Success":
+                    status_box.update(label="Learning path complete!", state="complete", expanded=False)
+                    st.toast("Learning path generated!", icon="✅")
+                elif status == "Partial":
+                    status_box.update(label="Completed with partial output", state="complete", expanded=False)
+                    st.toast("Generated with partial results.", icon="⚠️")
+                else:
+                    status_box.update(label="Generation failed", state="error", expanded=False)
+                    st.toast("Failed to generate learning path.", icon="❌")
+            except Exception as e:
+                elapsed = time.time() - start_time
+                traceback.print_exc()  # full details go to the terminal only
+                err_name = type(e).__name__
+                if "GoogleInvalidRequestError" in err_name:
+                    sanitized_exc = "Invalid Google API request"
+                elif "ExceptionGroup" in err_name:
+                    sanitized_exc = "MCP connection error"
+                else:
+                    sanitized_exc = err_name
+
+                snapshot = {
+                    "final_text": "",
+                    "tool_steps": [],
+                    "elapsed": elapsed,
+                    "tool_calls": 0,
+                    "tool_errors": 0,
+                    "doc_url": None,
+                    "playlist_url": None,
+                    "watch_urls": [],
+                    "has_doc": False,
+                    "doc_content_written": False,
+                    "has_playlist": False,
+                    "playlist_create_failed": False,
+                    "playlist_add_failed": False,
+                    "status": "Failed",
+                    "failure_reason": sanitized_exc,
+                    "error_type": err_name,
+                }
+                st.session_state.last_run = snapshot
+                st.session_state.run_snapshots.append(snapshot)
+                st.session_state.run_history.append(
+                    {
+                        "time": run_timestamp,
+                        "topic": topic_clean,
+                        "days": days,
+                        "level": level,
+                        "tool": secondary_tool,
+                        "duration": f"{elapsed:.0f}s",
+                        "tool calls": 0,
+                        "tool errors": 0,
+                        "document link found": False,
+                        "playlist link found": False,
+                        "status": "Failed",
+                        "failure reason": sanitized_exc,
+                    }
+                )
+                status_box.update(label="Generation failed", state="error", expanded=False)
+                st.toast("Something went wrong while generating.", icon="❌")
+            finally:
+                st.session_state.is_generating = False
+
+# Render persisted results inside the Output card outside the button block
+with output_placeholder:
+    last_run = st.session_state.last_run
+    if not last_run:
+        st.info("Fill in a topic on the left and click **Generate Learning Path** (or press **Ctrl+Enter**).")
+    else:
+        if last_run.get("error_type"):
+            st.error(
+                "Something went wrong while generating the learning path. "
+                "Please check your keys and MCP connections, then try again."
+            )
+            st.caption(f"Error type: {last_run['error_type']}")
+
+        tab_plan, tab_summary, tab_steps = st.tabs(["Plan", "Run Summary", "Tool Steps"])
+
+        with tab_plan:
+            link_col1, link_col2 = st.columns(2)
+            with link_col1:
+                if last_run["doc_url"]:
+                    _render_link_button("Open Document", last_run["doc_url"])
+                else:
+                    st.warning("Document link is missing from the generated output.")
+            with link_col2:
+                if last_run["playlist_url"] and last_run.get("playlist_create_failed"):
+                    _render_link_button("Open Playlist (unverified)", last_run["playlist_url"])
+                elif last_run["playlist_url"] and last_run["playlist_add_failed"]:
+                    _render_link_button("Open Playlist (may be empty)", last_run["playlist_url"])
+                elif last_run["playlist_url"]:
+                    _render_link_button("Open Playlist", last_run["playlist_url"])
+                else:
+                    st.warning("Playlist link is missing from the generated output.")
+
+            if last_run["final_text"]:
+                st.markdown(f"📚 {last_run['final_text']}")
+                st.download_button(
+                    "Download Plan (learning_path.md)",
+                    data=last_run["final_text"],
+                    file_name="learning_path.md",
+                    mime="text/markdown",
+                    key="download_plan_btn",
+                    on_click=_toast_plan_download,
+                )
+                st.caption("Copy-friendly plan (Markdown):")
+                st.code(last_run["final_text"], language="markdown")
             else:
-                st.error("No results were generated. Please try again.")
-        except Exception as e:
-            st.error(f"An error occurred: {str(e)}")
-            st.error("Please check your API keys and MCP configuration, and try again.")
-        finally:
-            st.session_state.is_generating = False
+                st.warning("No plan text was generated for this run.")
+
+        with tab_summary:
+            render_run_summary(
+                status=last_run["status"],
+                failure_reason=last_run["failure_reason"],
+                has_doc=last_run["has_doc"],
+                doc_content_written=last_run["doc_content_written"],
+                has_playlist=last_run["has_playlist"],
+                playlist_create_failed=last_run.get("playlist_create_failed", False),
+                playlist_add_failed=last_run["playlist_add_failed"],
+                watch_urls=last_run["watch_urls"],
+                elapsed=last_run["elapsed"],
+                tool_calls=last_run["tool_calls"],
+                tool_errors=last_run["tool_errors"],
+            )
+
+        with tab_steps:
+            if last_run["tool_steps"]:
+                for step in last_run["tool_steps"]:
+                    st.write(f"• {step}")
+            else:
+                st.info("No MCP tool steps were recorded for this run.")
+
+# Collapsed History expander below the two cards
+with st.expander("History", expanded=False):
+    if not st.session_state.run_history:
+        st.caption("No runs yet in this session.")
+    else:
+        st.dataframe(st.session_state.run_history, width="stretch", key="run_history_table")
+
+        history_indices = list(range(len(st.session_state.run_history)))
+        sel_col, btn_col = st.columns([3, 1])
+        with sel_col:
+            st.selectbox(
+                "Select a run to reload into Output",
+                options=history_indices,
+                format_func=lambda i: (
+                    f"#{i + 1} | {st.session_state.run_history[i]['time']} | "
+                    f"{st.session_state.run_history[i]['topic']} "
+                    f"({st.session_state.run_history[i]['status']})"
+                ),
+                key="history_select",
+            )
+        with btn_col:
+            st.write("")
+            st.button(
+                "Load Run",
+                key="load_history_btn",
+                on_click=_load_selected_run,
+                width="stretch",
+            )
+
+        csv_data = _history_to_csv(st.session_state.run_history)
+        st.download_button(
+            "Download Run History (CSV)",
+            data=csv_data,
+            file_name="run_history.csv",
+            mime="text/csv",
+            key="download_history_csv_btn",
+            on_click=_toast_csv_download,
+        )
