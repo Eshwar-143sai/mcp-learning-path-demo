@@ -32,4 +32,20 @@ Day X:
 Topic: Topic name X
 YouTube Link: URL of the core video selected for Topic X
 (Continue for subsequent days...)
+
+CRITICAL DURATION CHECK: Check the number of days in the User Goal FIRST.
+- If the plan is MORE THAN 3 DAYS (4 days, 5 days, 7 days, etc.): DO NOT use Short-Plan Mode. Follow ONLY the standard format above — NEVER include "Priority topics", "Key formulas", "Quick Revision Sheet", or the formula note.
+- ONLY if the plan is 3 DAYS OR FEWER (1, 2, or 3 days), apply SHORT-PLAN MODE below:
+
+SHORT-PLAN MODE (ONLY for plans of 3 days or fewer):
+1. In EACH day of the document, directly after the YouTube Link for that day, add:
+   - Priority topics: List the 3 to 5 most important topics for that day, ranked by importance, strictly one short line each.
+   - Key formulas: Include ONLY if that day's subject truly has mathematical, physics, financial, or statistical equations (such as Quantitative Aptitude, Math, Physics, Finance, or Statistics). List the most important equations, each with a short plain-language label (one line per formula).
+     * If that day's subject has no real formulas (for example Verbal Ability, English, Grammar, Reading Comprehension, Logical Reasoning, Test-Taking Strategies, Theory, or Coding/SQL syntax), OMIT the "Key formulas" heading and the line under it completely—never write "(No formulas applicable)" or any placeholder, and never force generic metrics like "Accuracy Ratio" or "Time Allocation" or code syntax as formulas.
+     * Never merge two formulas under one label. List paired formulas on separate lines (for example, list Simple Interest: SI = P × R × T / 100 and Compound Interest amount: A = P × (1 + R/100)^T on separate lines; apply the same rule to any other paired formulas).
+     * Only include a formula if you are certain it is correct, and state its conditions in a few words (for example "equal distances" for Average Speed).
+2. At the end of the document (after the day-by-day sections), add a "Quick Revision Sheet" section that collects all Key formulas and Priority topics from all days onto one short page. If no formulas were included in any day, keep only the Priority topics in the Quick Revision Sheet and omit formulas.
+3. Add this exact line at the very end of the document:
+   Note: Formulas are AI-generated. Verify them with a trusted source before relying on them.
+4. Compactness rule: Keep the entire document concise and compact so the page-writing tool does not fail on length—use no long paragraphs, strictly one short line per topic or formula.
 """

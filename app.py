@@ -34,10 +34,20 @@ WATCH_URL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+NOTION_CREATE_PAGE_SLUGS = {
+    "NOTION_CREATE_NOTION_PAGE",
+}
 NOTION_CONTENT_WRITE_SLUGS = {
+    "NOTION_CREATE_NOTION_PAGE",
     "NOTION_ADD_MULTIPLE_PAGE_CONTENT",
     "NOTION_APPEND_BLOCK_CHILDREN",
     "NOTION_ADD_PAGE_CONTENT",
+}
+DRIVE_CREATE_PAGE_SLUGS = {
+    "GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN",
+    "GOOGLEDOCS_CREATE_DOCUMENT",
+    "GOOGLEDRIVE_CREATE_FILE_FROM_TEXT",
+    "GOOGLEDRIVE_UPLOAD_FILE",
 }
 DRIVE_CONTENT_WRITE_SLUGS = {
     "GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN",
@@ -216,16 +226,34 @@ def _sanitize_reason(error_text: str = "", status_code=None) -> str:
     return "tool reported an error"
 
 
+def _is_content_write_slug(slug: str, secondary_tool: str) -> bool:
+    """Return True if a tool slug writes/modifies page or document content."""
+    upper = (slug or "").upper()
+    if secondary_tool == "Drive":
+        if upper in DRIVE_CONTENT_WRITE_SLUGS:
+            return True
+        return upper.startswith(("GOOGLEDOCS_", "GOOGLEDRIVE_")) and any(
+            kw in upper
+            for kw in ("ADD", "APPEND", "INSERT", "UPDATE", "BATCH", "CONTENT", "WRITE", "MARKDOWN", "TEXT")
+        )
+    if upper in NOTION_CONTENT_WRITE_SLUGS and upper not in NOTION_CREATE_PAGE_SLUGS:
+        return True
+    return upper.startswith("NOTION_") and any(
+        kw in upper for kw in ("ADD", "APPEND", "BLOCK", "CONTENT")
+    )
+
+
 def _parse_tool_message(
     msg: ToolMessage, secondary_tool: str
-) -> tuple[list[str], int, bool, bool, bool, list[str]]:
+) -> tuple[list[str], int, bool, bool, bool, bool, list[str]]:
     """
-    Parse a ToolMessage into (step_lines, error_count, playlist_create_failed, playlist_add_failed, doc_content_written, reasons).
+    Parse a ToolMessage into (step_lines, error_count, playlist_create_failed,
+    playlist_add_failed, doc_create_succeeded, doc_content_write_failed, reasons).
     Ensures error_count always matches the number of Failed (...) lines emitted to Tool Steps.
     """
     raw_text = _extract_text(msg.content).strip()
-    content_write_slugs = (
-        DRIVE_CONTENT_WRITE_SLUGS if secondary_tool == "Drive" else NOTION_CONTENT_WRITE_SLUGS
+    create_page_slugs = (
+        DRIVE_CREATE_PAGE_SLUGS if secondary_tool == "Drive" else NOTION_CREATE_PAGE_SLUGS
     )
 
     if msg.name == "COMPOSIO_MULTI_EXECUTE_TOOL" and raw_text:
@@ -243,7 +271,8 @@ def _parse_tool_message(
                 error_count = 0
                 playlist_create_failed = False
                 playlist_add_failed = False
-                doc_content_written = False
+                doc_create_succeeded = False
+                doc_content_write_failed = False
                 reasons: list[str] = []
 
                 for item in results:
@@ -256,8 +285,8 @@ def _parse_tool_message(
 
                     if succeeded:
                         lines.append(f"{slug}: Success")
-                        if slug in content_write_slugs:
-                            doc_content_written = True
+                        if slug in create_page_slugs:
+                            doc_create_succeeded = True
                     else:
                         status_code = resp_data.get("status_code")
                         err_msg = str(
@@ -275,6 +304,8 @@ def _parse_tool_message(
                             playlist_create_failed = True
                         if slug == "YOUTUBE_ADD_VIDEO_TO_PLAYLIST":
                             playlist_add_failed = True
+                        if _is_content_write_slug(slug, secondary_tool):
+                            doc_content_write_failed = True
 
                 if lines:
                     return (
@@ -282,20 +313,21 @@ def _parse_tool_message(
                         error_count,
                         playlist_create_failed,
                         playlist_add_failed,
-                        doc_content_written,
+                        doc_create_succeeded,
+                        doc_content_write_failed,
                         reasons,
                     )
 
             if payload.get("successful") is False:
                 err_msg = str(payload.get("error") or "")
                 reason = _sanitize_reason(err_msg)
-                return [f"{msg.name}: Failed ({reason})"], 1, False, False, False, [reason]
+                return [f"{msg.name}: Failed ({reason})"], 1, False, False, False, False, [reason]
 
     if _is_tool_error(msg):
         reason = _sanitize_reason(raw_text)
-        return [f"Result from {msg.name}: Failed ({reason})"], 1, False, False, False, [reason]
+        return [f"Result from {msg.name}: Failed ({reason})"], 1, False, False, False, False, [reason]
 
-    return [f"Result from {msg.name}"], 0, False, False, False, []
+    return [f"Result from {msg.name}"], 0, False, False, False, False, []
 
 
 def _format_failure_summary(reasons: list[str], has_doc: bool, has_playlist: bool) -> str:
@@ -602,7 +634,8 @@ if generate_clicked and not clear_clicked:
                 tool_error_count = 0
                 playlist_create_failed = False
                 playlist_add_failed = False
-                doc_content_written = False
+                doc_create_succeeded = False
+                doc_content_write_failed = False
 
                 for msg in messages:
                     if isinstance(msg, AIMessage):
@@ -619,7 +652,8 @@ if generate_clicked and not clear_clicked:
                             errs,
                             create_failed,
                             add_failed,
-                            content_ok,
+                            create_ok,
+                            write_failed,
                             reasons,
                         ) = _parse_tool_message(msg, secondary_tool)
                         tool_steps.extend(lines)
@@ -628,11 +662,15 @@ if generate_clicked and not clear_clicked:
                             playlist_create_failed = True
                         if add_failed:
                             playlist_add_failed = True
-                        if content_ok:
-                            doc_content_written = True
+                        if create_ok:
+                            doc_create_succeeded = True
+                        if write_failed:
+                            doc_content_write_failed = True
                         for r in reasons:
                             if r not in failure_reasons:
                                 failure_reasons.append(r)
+
+                doc_content_written = doc_create_succeeded and not doc_content_write_failed
 
                 final_text = ai_outputs[-1] if ai_outputs else ""
                 doc_url, playlist_url, watch_urls = _extract_links(final_text, secondary_tool)
