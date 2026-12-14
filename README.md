@@ -1,61 +1,57 @@
-# Learning Path Generator with Model Context Protocol (MCP)
+# Learning Path Generator (MCP + Gemini + Streamlit)
 
-This project is a Streamlit-based web application that generates personalized learning paths using the Model Context Protocol (MCP). It integrates with various services including YouTube, Google Drive, and Notion to create comprehensive learning experiences.
+A Streamlit web application that uses **Model Context Protocol (MCP)** with **Google Gemini (`gemini-2.5-flash`)**, **LangGraph**, **YouTube**, and **Notion / Google Drive** (via Composio Connect MCP) to generate a structured day-wise learning path document and curated video resources from a user's learning goal.
 
 ## Features
 
-- 🎯 Generate personalized learning paths based on your goals
-- 🎥 Integration with YouTube for video content
-- 📁 Google Drive integration for document storage
-- 📝 Notion integration for note-taking and organization
-- 🚀 Real-time progress tracking
-- 🎨 User-friendly Streamlit interface
-
-## Prerequisites
-
-- Python 3.10+
-- Google ai Studio API Key
-- Pipedream URLs for integrations (YouTube and either Drive or Notion)
-
-## Installation
-
-1. Clone the repository:
-
-2. Create and activate a virtual environment:
-
-3. Install the required packages:
-```bash
-pip install -r requirements.txt
-```
-
-## Configuration
-
-Before running the application, you'll need to set up:
-
-1. Google API Key
-2. Pipedream URLs for:
-   - YouTube (required)
-   - Google Drive or Notion (based on your preference)
-
-## Running the Application
-
-To start the application, run:
-```bash
-streamlit run app.py
-```
-
-The application will be available at `http://localhost:8501` by default.
-
-## Usage
-
-1. Enter your Google ai studio API key and Pipedream URLs in the sidebar
-2. Select your preferred secondary tool (Drive or Notion)
-3. Enter your learning goal (e.g., "I want to learn python basics in 3 days")
-4. Click "Generate Learning Path" to create your personalized learning plan
+- Generates a day-wise learning plan tailored to a user's goal and timeframe
+- Discovers real YouTube learning videos via MCP tools
+- Creates and populates a structured Notion page (or Google Drive document) with clickable video links
+- Loads API keys and MCP endpoints securely from `.env` (never committed to Git)
 
 ## Project Structure
 
-- `app.py` - Main Streamlit application
-- `utils.py` - Utility functions and helper methods
-- `prompt.py` - Prompt template
-- `requirements.txt` - Project dependencies
+- `app.py` — Streamlit UI, `.env` loading, progress tracking, and output formatting
+- `utils.py` — LangGraph ReAct agent and `MultiServerMCPClient` integration
+- `prompt.py` — Structured prompt instructions for planning and publishing the learning path
+- `requirements.txt` — Python dependencies
+- `.env.example` — Environment variable template
+- `TESTING.md` — QA test plan, functional/integration/security test cases, and execution report
+
+## How to Run
+
+1. **Clone the repository and open the folder:**
+   ```bash
+   cd mcp-learning-path-demo
+   ```
+
+2. **Create and activate a virtual environment:**
+   ```powershell
+   python -m venv venv
+   .\venv\Scripts\activate
+   ```
+
+3. **Install dependencies:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+4. **Configure environment variables:**
+   Copy `.env.example` to `.env` and fill in your credentials (`.env` is excluded by `.gitignore`):
+   ```env
+   GEMINI_API_KEY=your_gemini_api_key_here
+   COMPOSIO_API_KEY=your_composio_api_key_here
+   YOUTUBE_MCP_URL=https://connect.composio.dev/mcp
+   NOTION_MCP_URL=https://connect.composio.dev/mcp
+   DRIVE_MCP_URL=
+   ```
+
+5. **Run the Streamlit app:**
+   ```bash
+   streamlit run app.py
+   ```
+   Open `http://localhost:8501` in your browser.
+
+## QA & Testing
+
+See **[TESTING.md](./TESTING.md)** for the full QA test report, integration checks, edge-case coverage, and observed defects/mitigations.
