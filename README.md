@@ -18,10 +18,17 @@ A Streamlit web application that uses **Model Context Protocol (MCP)** with **Go
 - `.env.example` — Environment variable template
 - `TESTING.md` — QA test plan, functional/integration/security test cases, and execution report
 
+## Prerequisites
+
+- **Python 3.10+** (verified on Python 3.11)
+- Google AI Studio API Key (`GEMINI_API_KEY`)
+- Composio or MCP endpoint URLs for YouTube and Notion / Google Drive
+
 ## How to Run
 
 1. **Clone the repository and open the folder:**
    ```bash
+   git clone https://github.com/Eshwar-143sai/mcp-learning-path-demo.git
    cd mcp-learning-path-demo
    ```
 
@@ -37,7 +44,12 @@ A Streamlit web application that uses **Model Context Protocol (MCP)** with **Go
    ```
 
 4. **Configure environment variables:**
-   Copy `.env.example` to `.env` and fill in your credentials (`.env` is excluded by `.gitignore`):
+   Copy `.env.example` to `.env` (`.env` is excluded by `.gitignore`) and fill in your credentials:
+   ```bat
+   copy .env.example .env
+   ```
+   *(On macOS/Linux: `cp .env.example .env`)*
+
    ```env
    GEMINI_API_KEY=your_gemini_api_key_here
    COMPOSIO_API_KEY=your_composio_api_key_here
